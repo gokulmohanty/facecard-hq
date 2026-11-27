@@ -120,6 +120,59 @@ function mergeHistory(rc, history) {
   return rc;
 }
 
+// ---------- Subscription events (Supabase) override RevenueCat's live snapshot ----------
+// RevenueCat only reports a trial while it is running, so once a trial ends its start date was lost
+// and every finished sprint trial dropped out of the counts. The webhook log in Supabase keeps every
+// event forever, so trials, cancels, first payment, refunds, plan and status are rebuilt from it.
+async function fetchEvents() {
+  return sbGet('subscription_events?select=user_id,type,price,usd:raw->event->>price,usd2:raw->>price,period_type,product_id,created_at,' +
+    'app_uid:raw->event->>app_user_id,exp:raw->event->>expiration_at_ms,exp2:raw->>expiration_at_ms,reason:raw->event->>cancel_reason' +
+    '&environment=eq.PRODUCTION&order=created_at.asc');
+}
+function overlayEvents(rc, events) {
+  const by = {};
+  // Deleted accounts lose their user_id, so fall back to the store's app_user_id to keep their payments.
+  events.forEach((e) => { const id = e.user_id || e.app_uid; if (id) (by[id] = by[id] || []).push(e); });
+  const now = Date.now();
+  Object.keys(by).forEach((uid) => {
+    const evs = by[uid];
+    const c = rc[uid] || (rc[uid] = { id: uid, anon: false, firstSeen: new Date(evs[0].created_at), spent: 0 });
+    let trialStart = null, trialEnd = null, optOut = null, firstPurchase = null, spent = 0, plan = null, lastPrice = 0;
+    let paidExp = 0, refunded = false, lastType = null;
+    const payments = [];
+    evs.forEach((e) => {
+      const t = Date.parse(e.created_at), price = Number(e.usd != null ? e.usd : e.usd2 != null ? e.usd2 : e.price) || 0; // USD, not the local currency
+      const exp = Number(e.exp || e.exp2) || null;
+      lastType = e.type;
+      if (e.type === 'INITIAL_PURCHASE' && e.period_type === 'TRIAL' && !trialStart) { trialStart = t; trialEnd = exp || t + 14 * 864e5; }
+      if (e.type === 'CANCELLATION' && e.period_type === 'TRIAL' && trialStart && !optOut && e.reason !== 'BILLING_ERROR') optOut = t;
+      if (e.type === 'UNCANCELLATION' && e.period_type === 'TRIAL') optOut = null;
+      if (price !== 0) payments.push([t, Math.round(price * 100) / 100, e.product_id || null]);
+      if (price > 0) { spent += price; lastPrice = price; plan = e.product_id || plan; if (!firstPurchase) firstPurchase = t; refunded = false; }
+      if (price < 0) { spent += price; refunded = true; }
+      if (e.period_type === 'NORMAL' && exp && exp > paidExp) paidExp = exp;
+    });
+    let status;
+    if (refunded) status = 'refunded';
+    else if (spent > 0 && paidExp > now && lastType !== 'EXPIRATION') status = 'active';
+    else if (trialStart && trialEnd > now && lastType !== 'EXPIRATION') status = optOut ? 'cancelled_trial' : 'free_trial';
+    else status = 'expired';
+    Object.assign(c, { trialStart: trialStart ? new Date(trialStart) : null, trialEnd: trialEnd ? new Date(trialEnd) : null,
+      trialOptOut: optOut ? new Date(optOut) : null, firstPurchase: firstPurchase ? new Date(firstPurchase) : null,
+      spent: Math.max(0, Math.round(spent * 100) / 100), plan: plan || c.plan || null, lastPrice, status, payments, ghost: false, fromEvents: true });
+  });
+  // The event log starts Sep 24, 2026. A RevenueCat customer with a trial or purchase after that but no events of
+  // its own is a second ID (usually an anonymous one) for someone already counted above, so it must not count twice.
+  const logStart = events.length ? Date.parse(events[0].created_at) : Infinity;
+  Object.keys(rc).forEach((id) => {
+    const c = rc[id]; if (c.fromEvents) return;
+    const ts = c.trialStart ? new Date(c.trialStart).getTime() : 0, fp = c.firstPurchase ? new Date(c.firstPurchase).getTime() : 0;
+    if (ts >= logStart) { c.trialStart = null; c.trialEnd = null; c.trialOptOut = null; }
+    if (fp >= logStart) { c.spent = 0; c.firstPurchase = null; c.status = null; }
+  });
+  return rc;
+}
+
 // ---------- objections + Claude summary ----------
 async function insightFor(wk) {
   if (!wk.length) return null;
@@ -287,7 +340,27 @@ async function fetchContent(FC, warn) {
 function patchUI(html) {
   const swaps = [
     ["'<p class=\"insight\">' + esc(insight || fallbackInsight(wk, cats, counts)) + '</p>' +",
-     "wk.slice().reverse().slice(0, 6).map(function (o) { return '<div class=\"quote\" style=\"font-size:15px;color:var(--ink)\">' + esc(o.text) + '<small>' + esc(o.name || 'Someone') + ' \u00b7 ' + esc(o.cat) + ' \u00b7 ' + new Date(o.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + '</small></div>'; }).join('') +"]
+     "wk.slice().reverse().slice(0, 6).map(function (o) { return '<div class=\"quote\" style=\"font-size:15px;color:var(--ink)\">' + esc(o.text) + '<small>' + esc(o.name || 'Someone') + ' \u00b7 ' + esc(o.cat) + ' \u00b7 ' + new Date(o.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + '</small></div>'; }).join('') +"],
+    // Nov 26, 2026: FC TV matches the new HQ (no Sprint tab; season standings for the calendar month by paying users, ties by trial→paid;
+    // top numbers = downloads, trials, paying, revenue, download→paid)
+    ["function tvShow(c) {\n    return c.live ? esc(c.s.name) + '<small>Day ' + c.dayN + ' of ' + c.days + ' · ' + esc(c.s.city) + '</small>'\n      : c.toGo > 0 ? esc(c.s.name) + '<small>Starts in ' + c.toGo + ' day' + (c.toGo === 1 ? '' : 's') + ' · ' + fday(c.s.start) + '–' + fday(c.s.end) + '</small>'\n      : 'FaceCard HQ<small>' + esc(c.s.name) + ' wrapped ' + fday(c.s.end) + '</small>';\n  }",
+     "function tvShow(c) {\n    return 'FaceCard HQ<small>Season · ' + new Date(tvToday() + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' }) + '</small>';\n  }"],
+    ["function tvTotals(c) {\n    var a = c.all;\n    return [['DOWNLOADS', a.downloads], ['TRIALS', a.trials], ['PAYING', a.paid]].map(function (x) { return '<div><b>' + num(x[1]) + '</b><span>' + x[0] + '</span></div>'; }).join('') + '<small>ALL TIME</small>';\n  }",
+     "function tvTotals(c) {\n    var a = c.all, rev = 0;\n    Object.keys(raw.rc || {}).forEach(function (k) { var r = raw.rc[k]; ((r && r.payments) || []).forEach(function (x) { rev += Number(x[1]) || 0; }); });\n    return [['DOWNLOADS', num(a.downloads)], ['TRIALS', num(a.trials)], ['PAYING', num(a.paid)], ['REVENUE', money(Math.round(rev * 100) / 100)], ['DOWNLOAD → PAID', pct(a.downloads ? a.paid / a.downloads : 0)]].map(function (x) { return '<div><b>' + x[1] + '</b><span>' + x[0] + '</span></div>'; }).join('') + '<small>ALL TIME</small>';\n  }"],
+    [".tvtot b{font:900 36px/1 var(--display);",
+     ".tvtot b{font:900 28px/1 var(--display);"],
+    [".tvtot div{display:flex;align-items:baseline;gap:10px;background:#141413;border:1px solid #2B2B2A;border-radius:10px;padding:10px 18px}",
+     ".tvtot div{display:flex;align-items:baseline;gap:8px;background:#141413;border:1px solid #2B2B2A;border-radius:10px;padding:10px 14px}"],
+    [".tvtot span{font:800 14px/1 var(--display);letter-spacing:.16em;",
+     ".tvtot span{font:800 12px/1 var(--display);letter-spacing:.12em;"],
+    ["    var rows = (c.board.length ? c.board : c.S.board).slice(0, 6);",
+     "    var rows = FC.athleteTotals(people, cfg, tvToday().slice(0, 8) + '01', null).filter(function (a) { return a.paid || a.trials; }).map(function (a) { a.conv = a.trials ? a.paid / a.trials : 0; return a; }).sort(function (x, y) { return (y.paid - x.paid) || (y.conv - x.conv); }).slice(0, 6);"],
+    ["'<div class=\"tvsg\">STANDINGS<span>' + esc((c.live || c.toGo <= 0 ? c.s.name : 'Season').toUpperCase()) + '</span></div><h3>' + (c.live || c.toGo <= 0 ? esc(c.s.name) : 'The leaderboard') + '</h3>'",
+     "'<div class=\"tvsg\">STANDINGS<span>' + new Date(tvToday() + 'T12:00:00Z').toLocaleDateString('en-US', { month: 'long', timeZone: 'UTC' }).toUpperCase() + '</span></div><h3>Season standings</h3>'"],
+    ["    'Other': 'Log it under Stumped? on the Sprint tab. The most common ones become tomorrow’s role-play.'",
+     "    'Other': 'Log it in the Stumped? form on the Scoreboard. The most common ones become tomorrow’s role-play.'"],
+    ["    'Price': 'Free for 14 days, then $69.99 a year: about $1.35 a week. Show her where to cancel before she decides.',",
+     "    'Price': 'Free for 14 days, then $69 a year: about $1.33 a week. Show her where to cancel before she decides.',"],
   ];
   swaps.forEach(([a, b]) => { if (html.includes(a)) html = html.replace(a, b); });
   return html;
@@ -329,6 +402,20 @@ function patchUI(html) {
   if (env.REVENUECAT_API_KEY) { try { rc = await fetchRevenueCat(FC); } catch (e) { warn.push('RevenueCat: ' + e.message); } }
   else warn.push('RevenueCat key is not set yet.');
   rc = mergeHistory(rc, bundle.history);
+  try { rc = overlayEvents(rc, await fetchEvents()); } catch (e) { warn.push('Events: ' + e.message); }
+  // Rep memory: every account's rep code is saved in hq_store (key 'rep_memory') on each run. Deleting an account
+  // wipes its Supabase profile, so without this its trials and payments lose their rep. Accounts in the memory that
+  // no longer have a profile are added back as deleted accounts credited to the original rep.
+  try {
+    const mem = ((await sbGet('hq_store?select=value&key=eq.rep_memory'))[0] || {}).value || {};
+    Object.keys(sb.users || {}).forEach((id) => { const u = sb.users[id]; if (u && u.rep) mem[id] = u.rep; });
+    await sbUpsert('hq_store', { key: 'rep_memory', value: mem, updated_at: new Date().toISOString() }, 'key');
+    sb.users = sb.users || {};
+    Object.keys(mem).forEach((id) => {
+      if (sb.users[id] || !rc[id]) return;
+      sb.users[id] = { rep: mem[id], signup: rc[id].firstSeen || null, method: '', name: '', deleted: true };
+    });
+  } catch (e) { warn.push('Rep memory: ' + e.message); }
 
   const all = await sbGet('hq_objections?select=created_at,name,cat,text&order=created_at.asc');
   const cut30 = Date.now() - 30 * 864e5, cut7 = Date.now() - 7 * 864e5;
