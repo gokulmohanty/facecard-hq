@@ -5,6 +5,7 @@
 // Secrets: HQ_PASSWORD, SUPABASE_URL, SUPABASE_SERVICE_KEY, REVENUECAT_API_KEY, ANTHROPIC_API_KEY, APIFY_TOKEN (content tab)
 // Also read from Supabase each run: the roster (table reps), config overrides (hq_store key 'config',
 // e.g. {"appleTakeHome": 0.85}) and the facecard.tech/go link taps (views link_click_counts, link_click_daily).
+// Creators (reps rows with kind 'creator') stay off the roster; their results (view report_creator_results) go to the Creators tab.
 const fs = require('fs'), zlib = require('zlib'), { webcrypto: crypto } = require('crypto');
 const env = process.env;
 for (const k of Object.keys(env)) if (typeof env[k] === 'string') env[k] = env[k].trim();
@@ -378,7 +379,10 @@ function patchUI(html) {
   // The roster lives in Supabase (table reps): a new creator is one row there, no new bundle.enc.
   // A row overrides the bundle's entry with the same code; blanks keep the bundle's value.
   try {
-    const reps = await sbGet('reps?select=code,name,active,team,city,role,is_lead,instagram,tiktok,youtube&order=created_at.asc');
+    // Creators have their own tab, so only street reps make the roster. Until the creators migration is applied
+    // the reps table has no kind column and the first request fails: then everyone is a rep, as before.
+    const repCols = 'reps?select=code,name,active,team,city,role,is_lead,instagram,tiktok,youtube&order=created_at.asc';
+    const reps = await sbGet(repCols + '&kind=eq.rep').catch(() => sbGet(repCols));
     const byCode = {}; (FC.CONFIG.roster || []).forEach((r) => { byCode[r.code] = r; });
     const roster = [];
     reps.forEach((r) => {
@@ -437,11 +441,19 @@ function patchUI(html) {
   let sources = null;
   try { sources = await sbGet('report_rep_sources?select=*'); } catch (e) { console.log('Rep sources: ' + e.message); }
 
+  // Creators: per creator, the funnel from link tap to refund and what they have earned and been paid
+  // (15% of our proceeds from a customer's first payment, final after the hold; see the app repo's creators migration).
+  let creators = null;
+  try {
+    const [results, settings] = await Promise.all([sbGet('report_creator_results?select=*'), sbGet('creator_pay_settings?select=default_rate,hold_days')]);
+    creators = { results, settings: settings[0] || null };
+  } catch (e) { console.log('Creators: ' + e.message); }
+
   const label = 'Updated ' + new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date()) + ' ET';
-  const data = { sb, rc, meta: { label, warn: warn.join(' '), at: new Date().toISOString() }, objections, insight, cfg: FC.CONFIG, content, links, sources };
+  const data = { sb, rc, meta: { label, warn: warn.join(' '), at: new Date().toISOString() }, objections, insight, cfg: FC.CONFIG, content, links, sources, creators };
   const blob = await seal({ html: patchUI(bundle.ui), data }, env.HQ_PASSWORD);
   await sbUpsert('hq_public', { id: 1, blob, updated_at: new Date().toISOString() }, 'id');
   const n = Object.keys(sb.users || {}).length;
-  console.log(label + ' | supabase users ' + n + ' | revenuecat customers ' + Object.keys(rc).length + ' | objections ' + objections.length + ' | videos ' + (content ? content.videos.length : 0) + ' | roster ' + (FC.CONFIG.roster || []).length + ' | link codes ' + (links ? links.counts.length : 0) + (warn.length ? ' | WARN ' + warn.join(' ') : ''));
+  console.log(label + ' | supabase users ' + n + ' | revenuecat customers ' + Object.keys(rc).length + ' | objections ' + objections.length + ' | videos ' + (content ? content.videos.length : 0) + ' | roster ' + (FC.CONFIG.roster || []).length + ' | link codes ' + (links ? links.counts.length : 0) + ' | creators ' + (creators ? creators.results.length : 0) + (warn.length ? ' | WARN ' + warn.join(' ') : ''));
   if (warn.length && !n) process.exit(1);
 })().catch((e) => { console.error(e.message); process.exit(1); });
